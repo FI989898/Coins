@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Coins Bank">
+<meta name="theme-color" content="#101a33">
+<title>Coins Bank</title>
+<style>
+:root{color-scheme:dark;--bg:#101a33;--card:#1b2849;--line:#31426e;--text:#f4f6ff;--mute:#a9b4d6;--gold:#ffc83d;--red:#ff7b7b;--green:#62dca4}
+*{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+body{background:var(--bg);color:var(--text);font:17px/1.45 ui-rounded,-apple-system,system-ui,sans-serif;min-height:100vh;overflow-x:hidden;overflow-wrap:anywhere;touch-action:manipulation}
+main{max-width:460px;margin:0 auto;padding:calc(20px + env(safe-area-inset-top)) calc(18px + env(safe-area-inset-right)) calc(32px + env(safe-area-inset-bottom)) calc(18px + env(safe-area-inset-left))}
+h1{font-size:30px;margin:8px 0 18px}h2{font-size:20px;margin:26px 0 10px}
+p{margin:8px 0}.mute{color:var(--mute);font-size:15px}.center{text-align:center}
+button,input,select{font:inherit;width:100%;min-height:54px;border-radius:16px;border:1px solid var(--line);padding:12px 16px;color:var(--text);background:var(--card)}
+button{font-weight:700;margin-top:12px;cursor:pointer}button:active{transform:scale(.98)}
+.primary{background:var(--gold);border-color:var(--gold);color:#2b1d00}
+.danger{color:var(--red);border-color:var(--red)}
+input,select{background:#0b1327;margin-top:6px}
+.secret{-webkit-text-security:disc}
+label{display:block;margin-top:14px;font-weight:600}
+.card{background:var(--card);border-radius:24px;padding:18px;margin-top:14px}
+.coin{width:88px;height:88px;border-radius:50%;margin:0 auto 12px;background:var(--gold);border:7px double #a86f00;color:#7a4f00;display:grid;place-items:center;font-size:42px;font-weight:900;box-shadow:0 6px 0 #a86f00}
+.balance{font-size:clamp(34px,13vw,58px);font-weight:900;color:var(--gold);line-height:1.1}
+.status{font-weight:700;color:var(--green)}.status.locked{color:var(--red)}
+.tx{display:flex;justify-content:space-between;gap:12px;padding:12px 0;border-bottom:1px solid var(--line)}
+.plus{color:var(--green);font-weight:800;white-space:nowrap}.minus{color:var(--red);font-weight:800;white-space:nowrap}
+#modal{position:fixed;inset:0;background:#000a;display:none;align-items:flex-start;justify-content:center;padding:calc(60px + env(safe-area-inset-top)) 18px 18px;overflow:auto}
+#modal .card{width:100%;max-width:420px}
+#toast{position:fixed;left:18px;right:18px;bottom:calc(18px + env(safe-area-inset-bottom));max-width:424px;margin:auto;padding:14px 18px;border-radius:16px;background:var(--text);color:#101a33;font-weight:700;text-align:center;display:none;z-index:5}
+#toast.err{background:var(--red)}
+</style>
+</head>
+<body>
+<main id="app"></main>
+<div id="modal" role="dialog" aria-modal="true"></div>
+<div id="toast" role="status"></div>
+<script>
+"use strict";
+// ===== Konfiguration (nur ein Spiel-Code, keine echte Sicherheit) =====
+const ADMIN_CODE = "101813";
+const KEY = "coinsBank.v1";
+const MAX = 1e12; // technische Obergrenze pro Betrag und Konto
+
+let view = "home", currentId = null, isAdmin = false, toastTimer;
+const $ = s => document.querySelector(s);
+const esc = s => String(s).replace(/[&<>"']/g, c => "&#" + c.charCodeAt(0) + ";");
+const fmt = n => n.toLocaleString("de-DE");
+const norm = c => String(c).replace(/\s+/g, "").toUpperCase();
+
+// ===== Speicher =====
+function loadData() {
+  const raw = localStorage.getItem(KEY);
+  if (!raw) return { accounts: [] };
+  const d = JSON.parse(raw);
+  if (!Array.isArray(d.accounts)) throw new Error("Daten beschädigt");
+  return d;
+}
+function saveData(d) { localStorage.setItem(KEY, JSON.stringify(d)); }
+function accounts() {
+  try { return loadData().accounts; }
+  catch (e) { toast("Speicher kann nicht gelesen werden.", true); return []; }
+}
+const find = (id, list = accounts()) => list.find(a => a.id === id);
+
+// Jede Änderung: frisch laden, ändern, speichern. Bei Fehler wird nichts gespeichert.
+function commit(change, message) {
+  try {
+    const d = loadData();
+    change(d);
+    saveData(d);
+    toast(message);
+    return true;
+  } catch (e) {
+    toast(e.name === "Error" ? e.message : "Speichern nicht möglich.", true);
+    return false;
+  }
+}
+function need(d, id) {
+  const a = find(id, d.accounts);
+  if (!a) throw new Error("Konto existiert nicht mehr.");
+  return a;
+}
+
+// ===== Prüfungen =====
+function parseAmount(value, allowZero) {
+  const s = String(value).trim();
+  const n = Number(s);
+  if (!/^\d+$/.test(s) || n > MAX || (!allowZero && n === 0))
+    throw new Error("Bitte einen gültigen Betrag eingeben (ganze Zahl).");
+  return n;
+}
+function checkCode(d, code, ownId) {
+  if (!norm(code)) throw new Error("Bitte eine Geheimnummer eingeben.");
+  if (norm(code) === norm(ADMIN_CODE) || d.accounts.some(a => a.id !== ownId && norm(a.code) === norm(code)))
+    throw new Error("Dieser Code wird bereits verwendet.");
+}
+function book(a, amount, text) {
+  if (a.balance + amount < 0) throw new Error("Nicht genügend Coins vorhanden.");
+  if (a.balance + amount > MAX) throw new Error("Maximaler Kontostand erreicht.");
+  a.balance += amount;
+  a.history.unshift({ time: Date.now(), amount, text });
+  a.history.length = Math.min(a.history.length, 200);
+}
+
+// ===== Aktionen =====
+function login(code) {
+  if (!norm(code)) return toast("Bitte einen Code eingeben.", true);
+  if (norm(code) === norm(ADMIN_CODE)) { isAdmin = true; return go("admin"); }
+  const a = accounts().find(a => norm(a.code) === norm(code));
+  if (!a) return toast("Code nicht gefunden.", true);
+  go("account", a.id);
+}
+function logout() { isAdmin = false; currentId = null; go("home"); }
+
+function createAccount(name, code, start) {
+  const ok = commit(d => {
+    name = name.trim(); code = code.trim();
+    if (!name || name.length > 30) throw new Error("Bitte einen Namen mit 1 bis 30 Zeichen eingeben.");
+    if (d.accounts.some(a => a.name.toLowerCase() === name.toLowerCase()))
+      throw new Error("Dieser Name wird bereits verwendet.");
+    checkCode(d, code);
+    const amount = parseAmount(start, true);
+    const a = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 7), name, code, balance: 0, locked: false, history: [] };
+    book(a, amount, "Startguthaben");
+    d.accounts.push(a);
+  }, "Konto erstellt.");
+  if (ok) go("admin");
+}
+function addCoins(id, value) {
+  commit(d => book(need(d, id), parseAmount(value), "Administrator"), "Coins hinzugefügt.");
+  render();
+}
+function removeCoins(id, value) {
+  commit(d => book(need(d, id), -parseAmount(value), "Administrator"), "Coins abgezogen.");
+  render();
+}
+function setLock(id, locked) {
+  commit(d => { need(d, id).locked = locked; }, locked ? "Konto gesperrt." : "Konto entsperrt.");
+  render();
+}
+function changePin(id, code) {
+  commit(d => { const a = need(d, id); checkCode(d, code, id); a.code = code.trim(); }, "Geheimnummer geändert.");
+  render();
+}
+function deleteAccount(id) {
+  if (commit(d => { need(d, id); d.accounts = d.accounts.filter(a => a.id !== id); }, "Konto gelöscht.")) go("admin");
+}
+function transferCoins(targetId, value) {
+  const ok = commit(d => {
+    const from = need(d, currentId);
+    if (from.locked) throw new Error("Dieses Konto ist gesperrt.");
+    if (!targetId) throw new Error("Bitte einen Empfänger wählen.");
+    if (targetId === from.id) throw new Error("Du kannst nicht an dich selbst überweisen.");
+    const to = find(targetId, d.accounts);
+    if (!to) throw new Error("Das Empfängerkonto existiert nicht mehr.");
+    const amount = parseAmount(value);
+    book(from, -amount, "Überweisung an " + to.name);
+    book(to, amount, "Überweisung von " + from.name);
+  }, "Überweisung ausgeführt.");
+  if (ok) go("account", currentId);
+}
+
+// ===== Oberfläche =====
+function toast(text, error) {
+  const t = $("#toast");
+  t.textContent = text; t.className = error ? "err" : ""; t.style.display = "block";
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.style.display = "none", 2800);
+}
+function closeModal() { $("#modal").style.display = "none"; $("#modal").innerHTML = ""; }
+function ask(title, okLabel, onOk, field) {
+  const m = $("#modal");
+  m.innerHTML = `<form class="card" novalidate><h2 style="margin-top:0">${esc(title)}</h2>
+    ${field ? `<input id="mv" aria-label="${esc(title)}" autocomplete="off" ${field === "amount" ? 'inputmode="numeric" placeholder="Betrag"' : 'class="secret" placeholder="Neue Geheimnummer"'}>` : ""}
+    <button class="${okLabel === "Löschen" ? "danger" : "primary"}">${okLabel}</button>
+    <button type="button" data-a="cancel">Abbrechen</button></form>`;
+  m.style.display = "flex";
+  m.querySelector("form").onsubmit = e => {
+    e.preventDefault();
+    const value = field ? $("#mv").value : "";
+    closeModal(); onOk(value);
+  };
+  if (field) $("#mv").focus();
+}
+function go(next, id) {
+  view = next;
+  if (id !== undefined) currentId = id;
+  closeModal(); render(); scrollTo(0, 0);
+}
+const btn = (action, label, cls = "") => `<button type="button" class="${cls}" data-a="${action}">${label}</button>`;
+const status = a => `<span class="status ${a.locked ? "locked" : ""}">${a.locked ? "Gesperrt" : "Aktiv"}</span>`;
+const coinBox = a => `<div class="card center"><div class="coin">C</div><div class="balance">${fmt(a.balance)}</div><strong>COINS</strong><p>${status(a)}</p></div>`;
+const input = (id, label, extra = "") => `<label for="${id}">${label}</label><input id="${id}" autocomplete="off" ${extra}>`;
+
+function historyList(a) {
+  let lastDay = "";
+  const today = new Date().toDateString();
+  const rows = a.history.map(t => {
+    const date = new Date(t.time);
+    const day = date.toDateString() === today ? "Heute" : date.toLocaleDateString("de-DE");
+    const head = day !== lastDay ? `<p class="mute"><br>${day}</p>` : "";
+    lastDay = day;
+    return `${head}<div class="tx"><div>${esc(t.text)}<div class="mute">${date.toLocaleString("de-DE", { dateStyle: "short", timeStyle: "short" })}</div></div>
+      <span class="${t.amount < 0 ? "minus" : "plus"}">${t.amount < 0 ? "−" : "+"}${fmt(Math.abs(t.amount))}</span></div>`;
+  }).join("");
+  return `<h2>Verlauf</h2>${rows || '<p class="mute">Noch keine Buchungen.</p>'}`;
+}
+
+const screens = {
+  home: () => `<div class="center" style="padding-top:9vh"><div class="coin">C</div><h1>COINS BANK</h1><p class="mute">Virtuelle Konto-App</p></div>
+    <div style="margin-top:36px">${btn("code", "Code eingeben", "primary")}${btn("about", "Über die App")}</div>`,
+  about: () => `<h1>Über die App</h1><div class="card"><p>Coins sind reines Spielgeld. Es gibt kein echtes Geld, keine Zahlungen und keine Verbindung zu Banken.</p>
+    <p>Alle Konten werden nur auf diesem Gerät gespeichert. Nichts wird mit anderen Geräten synchronisiert.</p>
+    <p class="mute">Wenn du Website-Daten im Browser löschst, sind auch die Konten weg.</p></div>${btn("logout", "Zurück")}`,
+  code: () => `<h1>Code eingeben</h1><form data-f="login" novalidate>${input("code", "Dein Code", 'class="secret" autocapitalize="characters" spellcheck="false"')}
+    <button class="primary">Weiter</button></form>${btn("logout", "Zurück")}`,
+  admin: () => {
+    const list = accounts();
+    return `<h1>ADMINISTRATOR</h1><p class="mute">Konten verwalten</p>${btn("new", "+ Neues Konto", "primary")}
+    ${list.map(a => `<div class="card"><h2 style="margin-top:0">${esc(a.name)}</h2><div class="balance" style="font-size:30px">${fmt(a.balance)} Coins</div>
+      <p>Status: ${status(a)}</p><button type="button" data-a="manage" data-id="${a.id}">Verwalten</button></div>`).join("") || '<p class="card center">Noch keine Konten vorhanden.</p>'}
+    ${btn("logout", "Abmelden")}`;
+  },
+  new: () => `<h1>Neues Konto</h1><form data-f="create" novalidate>${input("name", "Kontoname", 'maxlength="30"')}
+    ${input("pin", "Geheimnummer / Konto-Code", 'class="secret" spellcheck="false"')}${input("start", "Startguthaben", 'inputmode="numeric" value="0"')}
+    <button class="primary">Konto erstellen</button></form>${btn("admin", "Zurück")}`,
+  manage: a => `<h1>${esc(a.name)}</h1>${coinBox(a)}
+    ${btn("add", "+ Coins hinzufügen", "primary")}${btn("remove", "− Coins abziehen")}${btn("pin", "Geheimnummer ändern")}
+    ${a.locked ? btn("unlock", "Konto entsperren") : btn("lock", "Konto sperren")}${btn("delete", "Konto löschen", "danger")}
+    ${historyList(a)}${btn("admin", "Zurück")}${btn("logout", "Abmelden")}`,
+  account: a => `<p class="mute">MEIN KONTO</p><h1>Hallo, ${esc(a.name)}</h1>${coinBox(a)}
+    ${btn("transfer", "Coins überweisen", "primary")}${historyList(a)}${btn("logout", "Abmelden")}`,
+  transfer: a => {
+    const others = accounts().filter(x => x.id !== a.id);
+    return `<h1>Coins überweisen</h1><p>Verfügbar: <strong>${fmt(a.balance)} Coins</strong></p>
+    ${others.length ? `<form data-f="transfer" novalidate><label for="to">Empfänger</label><select id="to"><option value="">Bitte wählen</option>
+      ${others.map(x => `<option value="${x.id}">${esc(x.name)}</option>`).join("")}</select>
+      ${input("amount", "Betrag", 'inputmode="numeric"')}<button class="primary">Überweisen</button></form>` : '<p class="card">Es gibt noch kein anderes Konto.</p>'}
+    ${btn("account", "Zurück")}`;
+  }
+};
+
+function render() {
+  if (["admin", "new", "manage"].includes(view) && !isAdmin) view = "home";
+  let account;
+  if (["manage", "account", "transfer"].includes(view)) {
+    account = find(currentId);
+    if (!account) { view = isAdmin ? "admin" : "home"; toast("Konto existiert nicht mehr.", true); }
+  }
+  $("#app").innerHTML = screens[view](account);
+}
+
+// ===== Ereignisse =====
+document.addEventListener("click", e => {
+  const el = e.target.closest("[data-a]");
+  if (!el) return;
+  const action = el.dataset.a, id = currentId;
+  const name = () => find(id)?.name ?? "";
+  if (action === "cancel") closeModal();
+  else if (action === "logout") logout();
+  else if (action === "manage") go("manage", el.dataset.id);
+  else if (action === "add") ask("Coins hinzufügen", "Hinzufügen", v => addCoins(id, v), "amount");
+  else if (action === "remove") ask("Coins abziehen", "Weiter", v => {
+    try {
+      const n = parseAmount(v), a = find(id);
+      if (a && n > a.balance) return toast("Nicht genügend Coins vorhanden.", true);
+      ask(`${fmt(n)} Coins von ${name()} abziehen?`, "Abziehen", () => removeCoins(id, v));
+    } catch (err) { toast(err.message, true); }
+  }, "amount");
+  else if (action === "pin") ask("Geheimnummer ändern", "Weiter", v =>
+    ask("Neue Geheimnummer wirklich speichern?", "Speichern", () => changePin(id, v)), "pin");
+  else if (action === "lock") ask(`Konto von ${name()} sperren?`, "Sperren", () => setLock(id, true));
+  else if (action === "unlock") setLock(id, false);
+  else if (action === "delete") ask("Möchtest du dieses Konto wirklich löschen?", "Löschen", () => deleteAccount(id));
+  else if (action === "transfer" && find(id)?.locked) toast("Dieses Konto ist gesperrt.", true);
+  else go(action);
+});
+document.addEventListener("submit", e => {
+  const f = e.target.dataset.f;
+  if (!f) return;
+  e.preventDefault();
+  const val = id => $("#" + id).value;
+  if (f === "login") login(val("code"));
+  if (f === "create" && isAdmin) createAccount(val("name"), val("pin"), val("start"));
+  if (f === "transfer") transferCoins(val("to"), val("amount"));
+});
+// Änderungen aus einem zweiten Tab übernehmen
+addEventListener("storage", () => { closeModal(); render(); });
+
+// Home-Bildschirm-Symbol ohne zweite Datei erzeugen
+(function makeIcon() {
+  const c = document.createElement("canvas");
+  c.width = c.height = 180;
+  const x = c.getContext("2d");
+  if (!x) return;
+  x.fillStyle = "#101a33"; x.fillRect(0, 0, 180, 180);
+  x.fillStyle = "#ffc83d"; x.beginPath(); x.arc(90, 90, 66, 0, 7); x.fill();
+  x.fillStyle = "#7a4f00"; x.font = "900 86px sans-serif"; x.textAlign = "center"; x.textBaseline = "middle";
+  x.fillText("C", 90, 94);
+  const link = document.createElement("link");
+  link.rel = "apple-touch-icon"; link.href = c.toDataURL("image/png");
+  document.head.appendChild(link);
+})();
+
+render();
+</script>
+</body>
+</html>
